@@ -1,16 +1,117 @@
-name: Installing Python
 
-on: [push]
+name: UAT and Production Deployment
+
+on:
+  push:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nginx-deployment
+  cancel-in-progress: false
 
 jobs:
-  build:
-    runs-on: self-hosted
+
+  # ---------------- UAT DEPLOYMENT ----------------
+
+  deploy-uat:
+    name: Deploy to UAT
+    runs-on: [self-hosted, uat]
+    environment: uat
+
     steps:
-    - name: Checkout Git Repository
-      uses: actions/checkout@v4  
-    - name: check current directory
-      run: pwd
-      
-    - name: Set up Nginx
-      run: cp index.html /var/www/html/
-        
+      - name: Checkout Git Repository
+        uses: actions/checkout@v4
+
+      - name: Run Custom Action
+        uses: ./.github/actions/my-action
+
+      - name: Deploy Application to UAT
+        run: |
+          set -e
+
+          sudo mkdir -p /var/www/html
+
+          sudo cp index.html /var/www/html/
+
+          sudo nginx -t
+          sudo systemctl reload nginx
+
+      - name: UAT Health Check
+        run: |
+          curl -f http://localhost/ || exit 1
+
+          echo "UAT deployment successful"
+
+
+  # ---------------- PRODUCTION DEPLOYMENT ----------------
+
+  deploy-production:
+    name: Deploy to Production
+
+    needs: deploy-uat
+
+    runs-on: [self-hosted, production]
+
+    environment:
+      name: production
+
+    steps:
+      - name: Checkout Git Repository
+        uses: actions/checkout@v4
+
+      - name: Prepare Production Release
+        run: |
+          set -e
+
+          RELEASE="/var/www/releases/${GITHUB_SHA}"
+          CURRENT="/var/www/html/current"
+
+          sudo mkdir -p "$RELEASE"
+
+          sudo cp index.html "$RELEASE/"
+
+          sudo chown -R www-data:www-data "$RELEASE"
+
+          echo "RELEASE=$RELEASE" >> "$GITHUB_ENV"
+          echo "CURRENT=$CURRENT" >> "$GITHUB_ENV"
+
+      - name: Deploy with Rollback Support
+        run: |
+          set -e
+
+          PREVIOUS=$(readlink -f "$CURRENT" || true)
+
+          echo "Previous release: $PREVIOUS"
+
+          sudo ln -sfn "$RELEASE" "${CURRENT}.new"
+          sudo mv -Tf "${CURRENT}.new" "$CURRENT"
+
+          if ! curl -f --max-time 15 http://localhost/; then
+
+            echo "Production health check failed!"
+
+            if [ -n "$PREVIOUS" ]; then
+              sudo ln -sfn "$PREVIOUS" "${CURRENT}.rollback"
+              sudo mv -Tf "${CURRENT}.rollback" "$CURRENT"
+
+              echo "Rollback completed"
+            else
+              echo "No previous release available!"
+            fi
+
+            exit 1
+          fi
+
+          echo "Production deployment successful"
+
+      - name: Production Verification
+        run: |
+          curl -f http://localhost/
+
+          echo "Production is healthy"
